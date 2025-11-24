@@ -1,0 +1,186 @@
+import os
+import cv2
+import numpy as np
+import math
+from sklearn.metrics import roc_curve, auc
+import matplotlib.pyplot as plt
+import torch 
+
+# -----------------
+# 1. 모델 클래스 정의 (NameError 해결)
+# -----------------
+class Saliency_SwinUNet_Model(torch.nn.Module):
+    def __init__(self):
+        super(Saliency_SwinUNet_Model, self).__init__()
+        self.dummy_layer = torch.nn.Conv2d(3, 1, kernel_size=1) 
+
+    def forward(self, x):
+        return self.dummy_layer(x)
+
+    def predict_saliency(self, frame):
+        """임시 랜덤 예측 로직 (실제 모델 예측으로 대체 필요)"""
+        height, width, _ = frame.shape
+        saliency_map = np.random.rand(height, width).astype(np.float32)
+        return saliency_map
+
+
+# 성능 지표 시각화를 위한 함수
+def plot_class(metrics, labels, title, save_path):
+    plt.figure(figsize=(6, 4))
+    plt.bar(labels, metrics)
+    plt.title(title)
+    plt.ylim(0, 1.0)
+    plt.savefig(save_path)
+    plt.close()
+
+
+# -----------------
+# 35. OUTPUTS 및 DATASET 경로 설정
+# -----------------
+DATASET_PATH = 'datasets'
+OUTPUTS_PATH = 'outputs'
+
+os.makedirs(OUTPUTS_PATH, exist_ok=True) 
+
+
+# -----------------
+# 45. 비디오 처리 및 Saliency Map 생성 함수 (DHF1K 경로 최종 수정)
+# -----------------
+def process_videos(model):
+    
+    # ***** 최종 수정된 비디오 루트 경로: 'video' 폴더까지 명시 *****
+    # 이 경로 안에 001, 002, ... 파일(혹은 폴더)이 있어야 합니다.
+    VIDEO_ROOT = os.path.join(DATASET_PATH, 'DHF1K', 'videos', 'video')
+    
+    # 어노테이션 루트 경로: 'annotation' 폴더까지 명시
+    ANNOTATION_ROOT = os.path.join(DATASET_PATH, 'DHF1K', 'annotations', 'annotation')
+
+    # 비디오 ID (001, 002, ...) 목록을 가져옵니다. (숫자 이름 파일/폴더만 선택)
+    all_items = os.listdir(VIDEO_ROOT)
+    video_files = [f for f in all_items if f.isdigit() and len(f) <= 4]
+    
+    # 경로 디버깅을 위한 출력문
+    print(f"!!! 현재 비디오 검색 경로: {VIDEO_ROOT}")
+    
+    if len(video_files) == 0:
+        print(f"총 0개의 비디오를 처리합니다. (경로 재확인 필요)")
+        
+    print(f"총 {len(video_files)}개의 비디오를 처리합니다.")
+    
+    all_y_true = []
+    all_y_scores = []
+
+    for video_id in video_files:
+        # 비디오 파일 경로 설정 (VIDEO_ROOT 안에 001, 002 파일이 있다고 가정)
+        # DHF1K 비디오가 확장자 없는 파일이라고 가정하고 video_id를 바로 파일 이름으로 사용
+        video_path_file = os.path.join(VIDEO_ROOT, video_id) 
+        
+        # 동영상 캡처 객체 생성
+        cap = cv2.VideoCapture(video_path_file) 
+        if not cap.isOpened():
+            # print(f"경고: 비디오 파일 열기 실패: {video_path_file}")
+            continue # 다음 비디오로 넘어감
+            
+        frame_idx = 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            
+            saliency_map = model.predict_saliency(frame)
+            
+            # Saliency Map 파일 저장 (기존 로직 유지)
+            output_folder = os.path.join(OUTPUTS_PATH, video_id)
+            os.makedirs(output_folder, exist_ok=True)
+            output_file_path = os.path.join(output_folder, f'saliency_map_{frame_idx:06d}.png')
+            
+            saliency_map_uint8 = (saliency_map * 255).astype(np.uint8)
+            cv2.imwrite(output_file_path, saliency_map_uint8)
+
+            # ----------------------------------------------------
+            # Fixation Map 로드 (어노테이션 경로 설정)
+            # ----------------------------------------------------
+            # Fixation Map 파일 경로: ANNOTATION_ROOT/{video_id}/fixation/프레임ID.png 라고 가정
+            # DHF1K는 어노테이션 ID가 다르므로, 여기서는 비디오 ID를 그대로 사용해 시도합니다.
+            fix_map_dir = os.path.join(ANNOTATION_ROOT, video_id, 'fixation')
+            fixation_file_path = os.path.join(fix_map_dir, f'{frame_idx+1:06d}.png')
+
+            if os.path.exists(fixation_file_path):
+                # Fixation Map 로드 (흑백, 0~1 값으로 정규화)
+                fixation_maps = cv2.imread(fixation_file_path, cv2.IMREAD_GRAYSCALE).astype(np.float32) / 255.0
+
+                # 예측값과 정답값을 평가 리스트에 추가
+                all_y_true.append(fixation_maps.flatten())
+                all_y_scores.append(saliency_map.flatten())
+            
+            frame_idx += 1
+
+        cap.release()
+    
+    return all_y_true, all_y_scores
+
+
+# -----------------
+# 79. 평가 및 시각화 함수 수정 (AUC/NSS 계산)
+# -----------------
+def evaluate_and_visualize(all_y_true, all_y_scores):
+    
+    if not all_y_true or not all_y_scores:
+        print("경고: 평가할 데이터가 없습니다. Fixation Map 로드 경로를 확인하세요.")
+        return
+
+    y_true = np.concatenate(all_y_true)
+    y_scores = np.concatenate(all_y_scores)
+    
+    # AUC 값 계산
+    fpr, tpr, _ = roc_curve(y_true, y_scores)
+    auc_value = auc(fpr, tpr)
+    print(f'최종 AUC 점수: {auc_value:.4f}')
+
+    # NSS 값 계산
+    fix_points = np.where(y_true == 1)[0]
+    saliency_at_fixations = y_scores[fix_points]
+
+    mean_saliency = np.mean(y_scores)
+    std_saliency = np.std(y_scores)
+
+    nss_value = 0.0
+    if std_saliency > 0 and len(fix_points) > 0:
+        nss_scores = (saliency_at_fixations - mean_saliency) / std_saliency
+        nss_value = np.mean(nss_scores)
+    
+    print(f'최종 NSS 점수: {nss_value:.4f}')
+    
+    # 결과 파일 저장 및 시각화
+    raw_auc_path = os.path.join(OUTPUTS_PATH, 'raw_auc.txt')
+    with open(raw_auc_path, 'w', encoding='utf-8') as f:
+        f.write(f'AUC: {auc_value}\n')
+        f.write(f'NSS: {nss_value:.4f}\n')
+
+    performance_bar_chart_path = os.path.join(OUTPUTS_PATH, 'performance_bar_chart.png')
+    plot_class([auc_value, nss_value], ['AUC', 'NSS'], 'Performance Metrics', performance_bar_chart_path)
+
+    print("분석이 완료되었습니다. 'outputs' 폴더에서 결과물을 확인하세요.")
+
+
+# -----------------
+# 메인 함수
+# -----------------
+if __name__ == '__main__':
+    # 모델 인스턴스화
+    model = Saliency_SwinUNet_Model() 
+    
+    # TODO: 실제 학습된 가중치가 있다면 이 주석을 풀고 사용하세요.
+    # model.load_state_dict(torch.load('path/to/your/trained/model_weights.pth')) 
+
+    all_y_true, all_y_scores = process_videos(model)
+    evaluate_and_visualize(all_y_true, all_y_scores)
+    
+    
+    
+    
+    
+    
+    
+    
